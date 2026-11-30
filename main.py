@@ -28,7 +28,8 @@ from physics import (scatter_estimate, total_expected_counts,
                      simulate_noisy_counts, log_projection,
                      effective_attenuation)
 from visualizations import (phantom_3d_render, geometry_3d, sinogram_display,
-                            noise_comparison, make_3d_scan_gif)
+                            noise_comparison, make_3d_scan_gif,
+                            make_detector_view_gif)
 from validation import run_all as run_validation
 
 # ── configuration ─────────────────────────────────────────────────────
@@ -155,10 +156,15 @@ def main():
     # 6f. noise comparison (2-D)
     noise_comparison(projections, noisy, N0, geo, 'noise_comparison.png')
 
-    # 6g. TRUE 3-D scan GIF
+    # 6g. TRUE 3-D scan GIF (gantry + sinogram build-up)
     print("  Creating 3-D scan animation (this may take a moment) …")
     make_3d_scan_gif(mu_mono, q_soft, q_bone, coords, projections, geo,
                      'cbct_scan.gif', n_frames=40)
+
+    # 6h. Detector-view GIF (gantry + live 2-D detector image)
+    print("  Creating detector-view animation …")
+    make_detector_view_gif(mu_mono, q_soft, q_bone, coords, projections,
+                           geo, N0, 'detector_scan.gif', n_frames=72)
 
     # ── validation ────────────────────────────────────────────────
     print("\n" + "=" * 55)
@@ -169,7 +175,7 @@ def main():
     print("\n✓ Pipeline complete.  Output files:")
     for f in ['slices.png', 'beam_hardening.png', 'phantom_3d.png',
               'geometry_3d.png', 'sinogram.png', 'noise_comparison.png',
-              'cbct_scan.gif']:
+              'cbct_scan.gif', 'detector_scan.gif']:
         print(f"    {f}")
 
 
