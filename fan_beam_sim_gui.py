@@ -1,0 +1,824 @@
+"""
+fan_beam_sim_gui.py — Interactive 2-D Fan-Beam CT Simulation
+=============================================================
+A live GUI for demonstrating fan-beam CT reconstruction algorithms.
+Adjust sliders on the left panel; the reconstructed image updates in
+real time on the right.
+
+Reconstruction methods implemented:
+  1. FBP via rebinning to parallel (rebin → ramp filter → back-project)
+  2. Direct fan-beam FBP (geometry-weighted ramp filter → weighted BP)
+  3. MLEM / Richardson-Lucy (iterative, Poisson noise model)
+  4. OSEM — Ordered Subsets EM (clinical standard, fast convergence)
+
+Requirements:  numpy, matplotlib, scipy, tkinter (standard with Python)
+Run:  python fan_beam_sim_gui.py
+"""
+
+import numpy as np
+import os, sys
+from scipy.ndimage import zoom
+from scipy.interpolate import RegularGridInterpolator
+import pydicom
+import tkinter as tk
+from tkinter import ttk
+import matplotlib
+matplotlib.use("TkAgg")
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+import threading, time
+
+# ═══════════════════════════════════════════════════════════════════════
+#  REAL CT SLICE — DICOM chest slice 2602 (HU → μ)
+# ═══════════════════════════════════════════════════════════════════════
+
+# Locate the DICOM file — check several likely locations
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_DICOM_CANDIDATES = [
+    os.path.join(_SCRIPT_DIR, "2602"),
+    os.path.join(_SCRIPT_DIR, "chest_slice_2602.dcm"),
+    os.path.expanduser("/v/raid1b/backup/cnguyen/CT_simulation/Heart_CT/2602"),
+    os.path.join(os.getcwd(), "2602"),
+    os.path.join(os.getcwd(), "chest_slice_2602.dcm"),
+]
+
+def _find_dicom():
+    for p in _DICOM_CANDIDATES:
+        if os.path.isfile(p):
+            return p
+    raise FileNotFoundError(
+        "DICOM file not found. Expected at /v/raid1b/backup/cnguyen/CT_simulation/Heart_CT "
+        "or next to this script as '2602' or 'chest_slice_2602.dcm'."
+    )
+
+def load_chest_ct(N=128):
+    """Load real patient chest CT slice and convert HU → μ (cm⁻¹).
+
+    Returns an N×N attenuation map in cm⁻¹.
+    """
+    ds = pydicom.dcmread(_find_dicom())
+    hu = (ds.pixel_array.astype(np.float64)
+          * float(getattr(ds, 'RescaleSlope', 1))
+          + float(getattr(ds, 'RescaleIntercept', 0)))
+    # HU → linear attenuation: μ = (HU + 1000)/1000 × μ_water
+    mu_water = 0.2   # cm⁻¹ at diagnostic energies
+    mu_full = np.clip((hu + 1000.0) / 1000.0 * mu_water, 0, None)
+    # Downsample to N×N
+    mu = zoom(mu_full, N / mu_full.shape[0], order=1)
+    return mu
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  FAN-BEAM FORWARD PROJECTOR
+# ═══════════════════════════════════════════════════════════════════════
+
+def fan_beam_forward(image, n_views, n_det, D_SO, D_SD):
+    """
+    Fan-beam forward projection using ray-driven line integrals.
+
+    Parameters
+    ----------
+    image  : (N, N) attenuation map
+    n_views: number of source angles over 360°
+    n_det  : number of detector bins
+    D_SO   : source-to-origin distance
+    D_SD   : source-to-detector distance
+
+    Returns
+    -------
+    sinogram : (n_views, n_det)
+    """
+    N = image.shape[0]
+    # pixel coords centred at origin
+    pix = np.linspace(-1, 1, N)
+    interp = RegularGridInterpolator((pix, pix), image,
+                                     method='linear',
+                                     bounds_error=False, fill_value=0.0)
+
+    det_width = 2.5  # normalised detector half-width
+    det_pos = np.linspace(-det_width, det_width, n_det)
+    betas = np.linspace(0, 2 * np.pi, n_views, endpoint=False)
+
+    sino = np.zeros((n_views, n_det), dtype=np.float64)
+    n_steps = int(3 * N)
+
+    for ib, beta in enumerate(betas):
+        # source position
+        sx = D_SO * np.cos(beta)
+        sy = D_SO * np.sin(beta)
+        # detector centre (opposite side)
+        dx_c = -D_SD * np.cos(beta) + sx
+        dy_c = -D_SD * np.sin(beta) + sy
+        # detector tangent direction
+        tx = -np.sin(beta)
+        ty =  np.cos(beta)
+
+        for id_, d in enumerate(det_pos):
+            # detector pixel position
+            dx = dx_c + d * tx
+            dy = dy_c + d * ty
+            # ray from source to detector pixel
+            ts = np.linspace(0, 1, n_steps)
+            rx = sx + ts * (dx - sx)
+            ry = sy + ts * (dy - sy)
+            pts = np.column_stack([rx, ry])
+            vals = interp(pts)
+            ray_len = np.sqrt((dx - sx)**2 + (dy - sy)**2)
+            sino[ib, id_] = np.sum(vals) * (ray_len / n_steps)
+
+    return sino
+
+
+def fan_beam_forward_fast(image, n_views, n_det, D_SO, D_SD):
+    """Vectorised fan-beam forward projector (much faster)."""
+    N = image.shape[0]
+    pix = np.linspace(-1, 1, N)
+    interp = RegularGridInterpolator((pix, pix), image,
+                                     method='linear',
+                                     bounds_error=False, fill_value=0.0)
+
+    det_width = 2.5
+    det_pos = np.linspace(-det_width, det_width, n_det)
+    betas = np.linspace(0, 2 * np.pi, n_views, endpoint=False)
+
+    sino = np.zeros((n_views, n_det), dtype=np.float64)
+    # Reduced steps for speed — still accurate enough for 128×128
+    n_steps = max(N, 128)
+    ts = np.linspace(0, 1, n_steps).reshape(-1, 1)
+
+    t_start = time.time()
+    for ib, beta in enumerate(betas):
+        sx = D_SO * np.cos(beta)
+        sy = D_SO * np.sin(beta)
+        dx_c = -D_SD * np.cos(beta) + sx
+        dy_c = -D_SD * np.sin(beta) + sy
+        tx = -np.sin(beta)
+        ty =  np.cos(beta)
+
+        # all detector positions at once
+        dx_all = dx_c + det_pos * tx   # (n_det,)
+        dy_all = dy_c + det_pos * ty
+
+        # rays: (n_steps, n_det) for x and y
+        rx = sx + ts * (dx_all - sx)   # (n_steps, n_det)
+        ry = sy + ts * (dy_all - sy)
+
+        pts = np.column_stack([rx.ravel(), ry.ravel()])  # (n_steps*n_det, 2)
+        vals = interp(pts).reshape(n_steps, n_det)
+
+        ray_lens = np.sqrt((dx_all - sx)**2 + (dy_all - sy)**2)
+        sino[ib, :] = np.sum(vals, axis=0) * (ray_lens / n_steps)
+
+        # Progress every 10 views
+        if (ib + 1) % 10 == 0 or ib == n_views - 1:
+            elapsed = time.time() - t_start
+            print(f"  [fwd] view {ib+1}/{n_views}  ({elapsed:.1f}s)")
+
+    return sino
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  RECONSTRUCTION ALGORITHMS
+# ═══════════════════════════════════════════════════════════════════════
+
+def _ramp_filter(sino, dt=1.0):
+    """Apply ramp (Ram-Lak) filter to each row of a sinogram.
+
+    Parameters
+    ----------
+    sino : (n_views, n_det) sinogram
+    dt   : detector bin spacing (in the same length units as the sinogram)
+
+    The ramp in frequency domain is |ν| where ν is in cycles per unit length.
+    Since np.fft.fftfreq returns cycles per *sample*, we divide by dt to
+    convert, giving |freq| / dt.
+    """
+    n_det = sino.shape[1]
+    # zero-pad to next power of 2
+    n_pad = int(2 ** np.ceil(np.log2(2 * n_det)))
+    padded = np.zeros((sino.shape[0], n_pad))
+    padded[:, :n_det] = sino
+
+    # ramp in frequency domain — scale to physical units
+    freqs = np.fft.fftfreq(n_pad)
+    ramp = np.abs(freqs) / dt
+
+    # filter
+    filtered = np.real(np.fft.ifft(np.fft.fft(padded, axis=1) * ramp, axis=1))
+    return filtered[:, :n_det]
+
+
+def recon_fbp_rebin(sinogram, n_views, n_det, D_SO, D_SD, N_recon=256):
+    """
+    FBP via rebinning: fan-beam → parallel-beam → standard FBP.
+
+    Step 1: Rebin fan-beam sinogram to parallel-beam sinogram
+    Step 2: Apply ramp filter
+    Step 3: Back-project
+    """
+    det_width = 2.5
+    det_pos = np.linspace(-det_width, det_width, n_det)
+    betas = np.linspace(0, 2 * np.pi, n_views, endpoint=False)
+
+    # --- Step 1: Rebin fan → parallel ---
+    # fan angle for each detector bin
+    gamma = np.arctan2(det_pos, D_SD)
+
+    # parallel-beam parameters
+    n_par_det = n_det
+    n_par_views = n_views
+    par_t = np.linspace(-1.2, 1.2, n_par_det)
+    par_theta = np.linspace(0, np.pi, n_par_views, endpoint=False)
+
+    par_sino = np.zeros((n_par_views, n_par_det))
+
+    for it, theta in enumerate(par_theta):
+        for is_, s in enumerate(par_t):
+            # corresponding fan-beam coords
+            gamma_val = np.arcsin(np.clip(s / D_SO, -1, 1))
+            beta_val = theta - gamma_val
+            # wrap beta to [0, 2π)
+            beta_val = beta_val % (2 * np.pi)
+
+            # interpolate from fan sinogram
+            ib_float = beta_val / (2 * np.pi) * n_views
+            id_float = (gamma_val - gamma[0]) / (gamma[-1] - gamma[0]) * (n_det - 1)
+
+            ib0 = int(np.floor(ib_float)) % n_views
+            ib1 = (ib0 + 1) % n_views
+            id0 = int(np.clip(np.floor(id_float), 0, n_det - 2))
+            id1 = id0 + 1
+
+            wb = ib_float - np.floor(ib_float)
+            wd = id_float - id0
+
+            val = ((1 - wb) * (1 - wd) * sinogram[ib0, id0] +
+                   (1 - wb) * wd * sinogram[ib0, id1] +
+                   wb * (1 - wd) * sinogram[ib1, id0] +
+                   wb * wd * sinogram[ib1, id1])
+            par_sino[it, is_] = val
+
+    # --- Step 2: Ramp filter (with correct detector spacing) ---
+    dt_par = par_t[1] - par_t[0]
+    filtered = _ramp_filter(par_sino, dt=dt_par)
+
+    # --- Step 3: Back-project ---
+    recon = np.zeros((N_recon, N_recon))
+    x = np.linspace(-1, 1, N_recon)
+    X, Y = np.meshgrid(x, x, indexing='ij')
+
+    for it, theta in enumerate(par_theta):
+        t_vals = X * np.cos(theta) + Y * np.sin(theta)
+        # interpolate filtered projection
+        proj = filtered[it, :]
+        indices = (t_vals - par_t[0]) / (par_t[-1] - par_t[0]) * (n_par_det - 1)
+        idx0 = np.clip(np.floor(indices).astype(int), 0, n_par_det - 2)
+        w = indices - idx0
+        bp = (1 - w) * proj[idx0] + w * proj[np.clip(idx0 + 1, 0, n_par_det - 1)]
+        recon += bp
+
+    recon *= np.pi / n_par_views
+    return np.clip(recon, 0, None)
+
+
+def recon_fbp_direct(sinogram, n_views, n_det, D_SO, D_SD, N_recon=256):
+    """
+    Direct fan-beam FBP (no rebinning).
+
+    Step 1: Geometry-dependent cosine weighting
+    Step 2: Ramp filter
+    Step 3: Distance-weighted back-projection
+
+    This is the 2-D analogue of 3-D FDK.
+    """
+    det_width = 2.5
+    det_pos = np.linspace(-det_width, det_width, n_det)
+    betas = np.linspace(0, 2 * np.pi, n_views, endpoint=False)
+
+    # --- Step 1: Cosine weight ---
+    gamma = np.arctan2(det_pos, D_SD)
+    cos_weight = np.cos(gamma)
+    weighted_sino = sinogram * cos_weight[np.newaxis, :]
+
+    # --- Step 2: Ramp filter (with correct detector spacing) ---
+    dt_fan = det_pos[1] - det_pos[0]
+    filtered = _ramp_filter(weighted_sino, dt=dt_fan)
+
+    # --- Step 3: Distance-weighted back-projection ---
+    recon = np.zeros((N_recon, N_recon))
+    x = np.linspace(-1, 1, N_recon)
+    X, Y = np.meshgrid(x, x, indexing='ij')
+
+    for ib, beta in enumerate(betas):
+        # rotate pixel coords into source frame
+        Xr =  X * np.cos(beta) + Y * np.sin(beta)
+        Yr = -X * np.sin(beta) + Y * np.cos(beta)
+
+        # distance from source to each voxel projected onto central ray
+        U = D_SO + Yr   # along source-detector axis
+
+        # detector coordinate for each voxel
+        det_val = D_SD * Xr / U
+
+        # distance weight
+        L2 = U ** 2
+
+        # interpolate filtered projection
+        indices = (det_val - det_pos[0]) / (det_pos[-1] - det_pos[0]) * (n_det - 1)
+        idx0 = np.clip(np.floor(indices).astype(int), 0, n_det - 2)
+        w = np.clip(indices - idx0, 0, 1)
+        proj = filtered[ib, :]
+        bp = (1 - w) * proj[idx0] + w * proj[np.clip(idx0 + 1, 0, n_det - 1)]
+
+        recon += bp * D_SO**2 / np.clip(L2, 1e-10, None)
+
+    # Factor: (1/2)*dbeta = (1/2)*(2π/n_views) = π/n_views
+    # Additional D_SD/D_SO factor corrects for flat-detector ↔ angular
+    # coordinate Jacobian in the ramp convolution (see Kak & Slaney §3.4).
+    recon *= np.pi / n_views * (D_SD / D_SO)
+    return np.clip(recon, 0, None)
+
+
+def _build_voxel_projectors(n_views, n_det, D_SO, D_SD, N_recon,
+                             view_indices=None):
+    """Build matched voxel-driven forward/back-projector pair.
+
+    For each view, every pixel is mapped to its detector bin coordinate
+    via the fan-beam geometry.  The forward projector splatters pixel
+    values to detector bins; the back-projector gathers detector values
+    to pixels.  The two are exact numerical transposes of each other,
+    which is required for MLEM/OSEM convergence.
+
+    Note: the sinogram is *generated* by a ray-driven projector
+    (fan_beam_forward_fast), so there is a small model mismatch.  A
+    production system would use the same system matrix everywhere.
+    """
+    det_width = 2.5
+    det_pos = np.linspace(-det_width, det_width, n_det)
+    all_betas = np.linspace(0, 2 * np.pi, n_views, endpoint=False)
+
+    if view_indices is None:
+        view_indices = np.arange(n_views)
+    betas = all_betas[view_indices]
+    n_sub = len(view_indices)
+
+    pix = np.linspace(-1, 1, N_recon)
+    dx_pix = pix[1] - pix[0]
+    X, Y = np.meshgrid(pix, pix, indexing='ij')
+
+    # Precompute projection index for each view — (n_sub, N, N)
+    proj_idx = np.zeros((n_sub, N_recon, N_recon))
+    for i, beta in enumerate(betas):
+        Xr =  X * np.cos(beta) + Y * np.sin(beta)
+        Yr = -X * np.sin(beta) + Y * np.cos(beta)
+        U = D_SO + Yr
+        det_val = D_SD * Xr / U
+        proj_idx[i] = (det_val - det_pos[0]) / (det_pos[-1] - det_pos[0]) * (n_det - 1)
+
+    def forward(image):
+        """Voxel-driven forward projector (splat pixels → detector bins)."""
+        sino = np.zeros((n_sub, n_det))
+        for i in range(n_sub):
+            idx = proj_idx[i].ravel()
+            vals = image.ravel() * dx_pix
+            idx0 = np.clip(np.floor(idx).astype(int), 0, n_det - 2)
+            w = np.clip(idx - idx0, 0, 1)
+            valid = (idx >= 0) & (idx <= n_det - 1)
+            np.add.at(sino[i], idx0[valid], ((1 - w) * vals)[valid])
+            np.add.at(sino[i], np.minimum(idx0 + 1, n_det - 1)[valid],
+                      (w * vals)[valid])
+        return sino
+
+    def backproject(sino_data):
+        """Matched back-projector (exact transpose of forward)."""
+        result = np.zeros((N_recon, N_recon))
+        for i in range(n_sub):
+            idx = proj_idx[i]
+            idx0 = np.clip(np.floor(idx).astype(int), 0, n_det - 2)
+            w = np.clip(idx - idx0, 0, 1)
+            valid = (idx >= 0) & (idx <= n_det - 1)
+            proj = sino_data[i]
+            bp = (1 - w) * proj[idx0] + w * proj[np.minimum(idx0 + 1, n_det - 1)]
+            result[valid] += bp[valid] * dx_pix
+        return result
+
+    return forward, backproject
+
+
+def recon_mlem(sinogram, n_views, n_det, D_SO, D_SD, N_recon=256,
+               n_iter=10, image_for_projector=None):
+    """
+    MLEM (Maximum-Likelihood Expectation-Maximisation) for transmission CT.
+
+    Uses the Richardson-Lucy / transmission ML update:
+      μ^(k+1) = μ^(k) / (A^T 1) · A^T (p / A μ^(k))
+
+    Uses a matched voxel-driven projector / back-projector pair so that
+    A^T is the exact numerical transpose of A — required for convergence.
+    """
+    forward, backproject = _build_voxel_projectors(
+        n_views, n_det, D_SO, D_SD, N_recon)
+
+    # Sensitivity image (A^T 1)
+    ones_sino = np.ones((n_views, n_det))
+    sens = backproject(ones_sino)
+    sens = np.clip(sens, 1e-6, None)
+
+    # Initial estimate
+    recon = np.ones((N_recon, N_recon)) * 0.05
+
+    # Measured sinogram (avoid zeros)
+    measured = np.clip(sinogram, 1e-10, None)
+
+    for iteration in range(n_iter):
+        est_sino = forward(recon)
+        est_sino = np.clip(est_sino, 1e-10, None)
+        ratio = measured / est_sino
+        bp_ratio = backproject(ratio)
+        recon = recon / sens * bp_ratio
+        recon = np.clip(recon, 0, None)
+
+    return recon
+
+
+def recon_osem(sinogram, n_views, n_det, D_SO, D_SD, N_recon=256,
+               n_iter=5, n_subsets=12):
+    """
+    OSEM (Ordered Subsets Expectation-Maximisation) — the clinical standard.
+
+    Identical to MLEM but processes views in subsets: each subset triggers
+    an image update, so one OSEM "iteration" (all subsets) ≈ n_subsets
+    MLEM iterations in convergence speed.
+
+    Typical clinical settings: 4–20 subsets, 2–5 iterations.
+    """
+    # Divide views into interleaved subsets for better angular coverage
+    all_views = np.arange(n_views)
+    subsets = [all_views[i::n_subsets] for i in range(n_subsets)]
+
+    # Precompute projector pairs and sensitivity images per subset
+    print(f"  [OSEM] Precomputing {n_subsets} subset projectors…")
+    subset_ops = []
+    for s_idx, s_views in enumerate(subsets):
+        fwd, bp = _build_voxel_projectors(
+            n_views, n_det, D_SO, D_SD, N_recon, view_indices=s_views)
+        # Subset sensitivity
+        ones_sub = np.ones((len(s_views), n_det))
+        sens_sub = bp(ones_sub)
+        sens_sub = np.clip(sens_sub, 1e-6, None)
+        subset_ops.append((s_views, fwd, bp, sens_sub))
+
+    # Initial estimate
+    recon = np.ones((N_recon, N_recon)) * 0.05
+
+    # Measured sinogram (avoid zeros)
+    measured = np.clip(sinogram, 1e-10, None)
+
+    for iteration in range(n_iter):
+        for s_idx, (s_views, fwd, bp, sens_sub) in enumerate(subset_ops):
+            meas_sub = measured[s_views, :]
+
+            est_sub = fwd(recon)
+            est_sub = np.clip(est_sub, 1e-10, None)
+
+            ratio = meas_sub / est_sub
+            bp_ratio = bp(ratio)
+
+            recon = recon / sens_sub * bp_ratio
+            recon = np.clip(recon, 0, None)
+
+        print(f"  [OSEM] iteration {iteration + 1}/{n_iter} done")
+
+    return recon
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  GUI APPLICATION
+# ═══════════════════════════════════════════════════════════════════════
+
+class FanBeamSimGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("2-D Fan-Beam CT Simulation")
+        self.root.configure(bg="#1e1e2e")
+
+        # Try to maximise window
+        try:
+            self.root.state('zoomed')
+        except:
+            self.root.geometry("1400x900")
+
+        # --- phantom cache ---
+        self.phantom_size = 128  # keep small for speed
+        print("[DEBUG] Loading DICOM chest slice...")
+        try:
+            self.phantom = load_chest_ct(self.phantom_size)
+            print(f"[DEBUG] Loaded OK — shape {self.phantom.shape}, "
+                  f"range [{self.phantom.min():.4f}, {self.phantom.max():.4f}] cm⁻¹")
+        except Exception as e:
+            print(f"[ERROR] Failed to load DICOM: {e}")
+            import traceback; traceback.print_exc()
+            sys.exit(1)
+        self.sinogram = None
+        self.recon_image = None
+        self.busy = False
+
+        # --- layout: left panel (1/5) + right panel (4/5) ---
+        self.left_frame = tk.Frame(root, bg="#1e1e2e", width=280)
+        self.left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=0, pady=0)
+        self.left_frame.pack_propagate(False)
+
+        self.right_frame = tk.Frame(root, bg="#1e1e2e")
+        self.right_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+
+        # ═══ LEFT PANEL — Controls ═══
+        self._build_controls()
+
+        # ═══ RIGHT PANEL — Figures ═══
+        self._build_figures()
+
+        # Initial run
+        self.root.after(500, self.run_simulation)
+
+    def _build_controls(self):
+        f = self.left_frame
+
+        # Title
+        tk.Label(f, text="CT Simulation", font=("Arial", 16, "bold"),
+                 fg="#cdd6f4", bg="#1e1e2e").pack(pady=(15, 2))
+        tk.Label(f, text="Fan-Beam Parameters", font=("Arial", 10),
+                 fg="#a6adc8", bg="#1e1e2e").pack(pady=(0, 15))
+
+        sep_color = "#45475a"
+
+        # --- Acquisition parameters ---
+        self._section_label("ACQUISITION")
+
+        self.var_views = tk.IntVar(value=36)
+        self._make_slider("Projection Views", self.var_views, 10, 180,
+                          "Number of source angles around the object")
+
+        self.var_det = tk.IntVar(value=64)
+        self._make_slider("Detector Bins", self.var_det, 32, 256,
+                          "Number of detector elements")
+
+        ttk.Separator(f, orient='horizontal').pack(fill=tk.X, padx=15, pady=8)
+
+        # --- Noise ---
+        self._section_label("NOISE MODEL")
+
+        self.var_N0 = tk.IntVar(value=10000)
+        self._make_slider("Photon Count (N₀)", self.var_N0, 100, 50000,
+                          "Incident photons per ray — lower = noisier")
+
+        ttk.Separator(f, orient='horizontal').pack(fill=tk.X, padx=15, pady=8)
+
+        # --- Reconstruction ---
+        self._section_label("RECONSTRUCTION")
+
+        self.var_method = tk.StringVar(value="Direct Fan-Beam FBP")
+        tk.Label(f, text="Algorithm", font=("Arial", 9),
+                 fg="#a6adc8", bg="#1e1e2e").pack(anchor='w', padx=20)
+        methods = ["FBP (Rebin→Parallel)", "Direct Fan-Beam FBP",
+                   "MLEM (Iterative)", "OSEM (Clinical)"]
+        self.method_combo = ttk.Combobox(f, textvariable=self.var_method,
+                                          values=methods, state='readonly', width=25)
+        self.method_combo.pack(padx=20, pady=(2, 8))
+        self.method_combo.bind("<<ComboboxSelected>>", lambda e: self.run_simulation())
+
+        self.var_mlem_iter = tk.IntVar(value=5)
+        self._make_slider("MLEM/OSEM Iterations", self.var_mlem_iter, 1, 30,
+                          "More iterations = sharper but slower")
+
+        self.var_osem_subsets = tk.IntVar(value=12)
+        self._make_slider("OSEM Subsets", self.var_osem_subsets, 2, 24,
+                          "Subsets per iteration (OSEM only, typical: 6–16)")
+
+        ttk.Separator(f, orient='horizontal').pack(fill=tk.X, padx=15, pady=8)
+
+        # --- Geometry (less commonly changed) ---
+        self._section_label("GEOMETRY (fixed)")
+
+        tk.Label(f, text="D_SO = 5.0    D_SD = 10.0", font=("Arial", 9),
+                 fg="#6c7086", bg="#1e1e2e").pack(anchor='w', padx=20)
+        tk.Label(f, text="Real CT: Chest slice 2602", font=("Arial", 9),
+                 fg="#6c7086", bg="#1e1e2e").pack(anchor='w', padx=20)
+        tk.Label(f, text="128×128 (downsampled)", font=("Arial", 9),
+                 fg="#6c7086", bg="#1e1e2e").pack(anchor='w', padx=20, pady=(0, 10))
+
+        # --- Run button ---
+        self.btn_run = tk.Button(f, text="▶  Reconstruct", font=("Arial", 12, "bold"),
+                                 fg="#1e1e2e", bg="#a6e3a1", activebackground="#94e2d5",
+                                 relief='flat', padx=20, pady=8,
+                                 command=self.run_simulation)
+        self.btn_run.pack(pady=(10, 5), padx=20, fill=tk.X)
+
+        self.status_label = tk.Label(f, text="Ready", font=("Arial", 9, "italic"),
+                                      fg="#a6adc8", bg="#1e1e2e")
+        self.status_label.pack(pady=(0, 10))
+
+        # --- Metrics ---
+        self.metrics_label = tk.Label(f, text="", font=("Arial", 9),
+                                       fg="#cdd6f4", bg="#1e1e2e",
+                                       justify=tk.LEFT)
+        self.metrics_label.pack(anchor='w', padx=20, pady=(5, 10))
+
+    def _section_label(self, text):
+        tk.Label(self.left_frame, text=text, font=("Arial", 9, "bold"),
+                 fg="#89b4fa", bg="#1e1e2e").pack(anchor='w', padx=20, pady=(5, 2))
+
+    def _make_slider(self, label, var, lo, hi, tooltip=""):
+        f = self.left_frame
+        tk.Label(f, text=label, font=("Arial", 9),
+                 fg="#a6adc8", bg="#1e1e2e").pack(anchor='w', padx=20)
+
+        slider_frame = tk.Frame(f, bg="#1e1e2e")
+        slider_frame.pack(fill=tk.X, padx=20)
+
+        slider = tk.Scale(slider_frame, variable=var, from_=lo, to=hi,
+                          orient=tk.HORIZONTAL, bg="#1e1e2e", fg="#cdd6f4",
+                          troughcolor="#313244", highlightthickness=0,
+                          sliderrelief='flat', length=200,
+                          font=("Arial", 8))
+        slider.pack(fill=tk.X)
+
+        if tooltip:
+            tk.Label(f, text=tooltip, font=("Arial", 7),
+                     fg="#6c7086", bg="#1e1e2e", wraplength=240).pack(
+                         anchor='w', padx=25, pady=(0, 5))
+
+    def _build_figures(self):
+        self.fig = Figure(figsize=(12, 5), dpi=100, facecolor='#1e1e2e')
+
+        # 3 subplots: phantom | sinogram | reconstruction
+        self.ax_phantom = self.fig.add_subplot(1, 3, 1)
+        self.ax_sino    = self.fig.add_subplot(1, 3, 2)
+        self.ax_recon   = self.fig.add_subplot(1, 3, 3)
+
+        for ax in [self.ax_phantom, self.ax_sino, self.ax_recon]:
+            ax.set_facecolor('#1e1e2e')
+            ax.tick_params(colors='#a6adc8', labelsize=7)
+            for spine in ax.spines.values():
+                spine.set_color('#45475a')
+
+        self.ax_phantom.set_title("Ground Truth (CT Slice)", color='#cdd6f4', fontsize=11, pad=10)
+        self.ax_sino.set_title("Fan-Beam Sinogram", color='#cdd6f4', fontsize=11, pad=10)
+        self.ax_recon.set_title("Reconstruction", color='#cdd6f4', fontsize=11, pad=10)
+
+        # show phantom
+        self.ax_phantom.imshow(self.phantom.T, cmap='gray', origin='lower',
+                               extent=[-1, 1, -1, 1])
+        self.ax_phantom.set_xlabel("x [cm]", color='#a6adc8', fontsize=8)
+        self.ax_phantom.set_ylabel("y [cm]", color='#a6adc8', fontsize=8)
+
+        self.fig.tight_layout(pad=2)
+
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self.right_frame)
+        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        self.canvas.draw()
+
+    def run_simulation(self):
+        if self.busy:
+            return
+        self.busy = True
+        self.btn_run.config(state='disabled', text="⏳ Working…")
+        self.status_label.config(text="Forward projecting…")
+        self.root.update()
+
+        # Run in thread to keep GUI responsive
+        t = threading.Thread(target=self._do_simulation, daemon=True)
+        t.start()
+
+    def _do_simulation(self):
+        try:
+            n_views = self.var_views.get()
+            n_det   = self.var_det.get()
+            N0      = self.var_N0.get()
+            method  = self.var_method.get()
+            n_iter  = self.var_mlem_iter.get()
+            n_subsets = self.var_osem_subsets.get()
+
+            D_SO = 5.0
+            D_SD = 10.0
+            N_recon = self.phantom_size
+
+            print(f"[DEBUG] Starting simulation: {n_views} views, {n_det} det, "
+                  f"N0={N0}, method={method}")
+
+            # --- Forward project ---
+            t0 = time.time()
+            sino = fan_beam_forward_fast(self.phantom, n_views, n_det, D_SO, D_SD)
+            t_fwd = time.time() - t0
+            print(f"[DEBUG] Forward projection done in {t_fwd:.1f}s, "
+                  f"sino shape={sino.shape}, range=[{sino.min():.4f}, {sino.max():.4f}]")
+
+            self.root.after(0, lambda: self.status_label.config(
+                text=f"Forward done ({t_fwd:.1f}s). Reconstructing…"))
+
+            # --- Add Poisson noise ---
+            sino_clean = sino.copy()
+            primary = N0 * np.exp(-sino)
+            noisy_counts = np.random.poisson(np.clip(primary, 0.1, None))
+            noisy_counts = np.clip(noisy_counts, 1, None).astype(float)
+            sino_noisy = -np.log(noisy_counts / N0)
+            sino_noisy = np.clip(sino_noisy, 0, None)
+
+            self.sinogram = sino_noisy
+
+            # --- Reconstruct ---
+            t1 = time.time()
+            if method == "FBP (Rebin→Parallel)":
+                recon = recon_fbp_rebin(sino_noisy, n_views, n_det, D_SO, D_SD, N_recon)
+            elif method == "Direct Fan-Beam FBP":
+                recon = recon_fbp_direct(sino_noisy, n_views, n_det, D_SO, D_SD, N_recon)
+            elif method == "MLEM (Iterative)":
+                recon = recon_mlem(sino_noisy, n_views, n_det, D_SO, D_SD, N_recon, n_iter)
+            elif method == "OSEM (Clinical)":
+                # Cap subsets to not exceed number of views
+                n_sub = min(n_subsets, n_views)
+                recon = recon_osem(sino_noisy, n_views, n_det, D_SO, D_SD,
+                                   N_recon, n_iter, n_sub)
+            else:
+                recon = recon_fbp_direct(sino_noisy, n_views, n_det, D_SO, D_SD, N_recon)
+
+            t_recon = time.time() - t1
+            self.recon_image = recon
+
+            # --- Compute metrics ---
+            # RMSE vs true phantom
+            mask = self.phantom > 0.001
+            if mask.any():
+                rmse = np.sqrt(np.mean((recon[mask] - self.phantom[mask])**2))
+            else:
+                rmse = np.sqrt(np.mean((recon - self.phantom)**2))
+
+            # Peak value
+            peak = recon.max()
+
+            metrics_text = (f"Forward:  {t_fwd:.1f} s\n"
+                           f"Recon:    {t_recon:.1f} s\n"
+                           f"RMSE:     {rmse:.4f} cm⁻¹\n"
+                           f"Peak μ:   {peak:.4f} cm⁻¹")
+
+            print(f"[DEBUG] Recon done in {t_recon:.1f}s — RMSE={rmse:.4f}, peak={peak:.4f}")
+
+            # --- Update plots (must be on main thread) ---
+            self.root.after(0, lambda: self._update_plots(sino_noisy, recon,
+                                                           method, metrics_text))
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            print(f"[ERROR] Simulation failed: {e}")
+            self.root.after(0, lambda: self.status_label.config(text=f"Error: {e}"))
+            self.root.after(0, lambda: self._reset_button())
+
+    def _update_plots(self, sino, recon, method, metrics_text):
+        # Sinogram
+        self.ax_sino.clear()
+        self.ax_sino.set_title("Fan-Beam Sinogram", color='#cdd6f4', fontsize=11, pad=10)
+        self.ax_sino.imshow(sino, cmap='hot', aspect='auto', origin='lower')
+        self.ax_sino.set_xlabel("Detector bin", color='#a6adc8', fontsize=8)
+        self.ax_sino.set_ylabel("View angle", color='#a6adc8', fontsize=8)
+        self.ax_sino.tick_params(colors='#a6adc8', labelsize=7)
+
+        # Reconstruction
+        self.ax_recon.clear()
+        short_name = method.split("(")[0].strip() if "(" in method else method
+        self.ax_recon.set_title(f"Recon: {short_name}", color='#cdd6f4', fontsize=11, pad=10)
+        vmax = max(self.phantom.max(), 0.01)
+        self.ax_recon.imshow(recon.T, cmap='gray', origin='lower',
+                             extent=[-1, 1, -1, 1], vmin=0, vmax=vmax)
+        self.ax_recon.set_xlabel("x [cm]", color='#a6adc8', fontsize=8)
+        self.ax_recon.set_ylabel("y [cm]", color='#a6adc8', fontsize=8)
+        self.ax_recon.tick_params(colors='#a6adc8', labelsize=7)
+
+        self.fig.tight_layout(pad=2)
+        self.canvas.draw()
+
+        self.metrics_label.config(text=metrics_text)
+        self._reset_button()
+
+    def _reset_button(self):
+        self.busy = False
+        self.btn_run.config(state='normal', text="▶  Reconstruct")
+        self.status_label.config(text="Done ✓")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  MAIN
+# ═══════════════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    root = tk.Tk()
+
+    # Dark theme for ttk widgets
+    style = ttk.Style()
+    style.theme_use('clam')
+    style.configure("TCombobox",
+                    fieldbackground="#313244",
+                    background="#313244",
+                    foreground="#cdd6f4",
+                    selectbackground="#45475a")
+    style.configure("TSeparator", background="#45475a")
+
+    app = FanBeamSimGUI(root)
+    root.mainloop()
