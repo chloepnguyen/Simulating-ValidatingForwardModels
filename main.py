@@ -21,6 +21,9 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
+OUTDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main")
+os.makedirs(OUTDIR, exist_ok=True)
+
 from phantom import create_phantom, mu_at_energy, DEFAULT_ENERGIES, DEFAULT_WEIGHTS
 from forward_model import make_geometry, forward_project, ideal_counts, forward_project_poly
 from reconstruction import fdk_reconstruct
@@ -122,7 +125,7 @@ def main():
 
     fig.suptitle('3-D CBCT: Phantom vs FDK Reconstruction', fontsize=14)
     fig.tight_layout()
-    fig.savefig('slices.png', dpi=150)
+    fig.savefig(os.path.join(OUTDIR, 'slices.png'), dpi=150)
     plt.close(fig)
     print("  Saved slices.png")
 
@@ -140,31 +143,31 @@ def main():
     ax2.legend()
     ax2.grid(True, alpha=0.3)
     fig2.tight_layout()
-    fig2.savefig('beam_hardening.png', dpi=150)
+    fig2.savefig(os.path.join(OUTDIR, 'beam_hardening.png'), dpi=150)
     plt.close(fig2)
     print("  Saved beam_hardening.png")
 
     # 6c. TRUE 3-D phantom render
-    phantom_3d_render(mu_mono, q_soft, q_bone, coords, 'phantom_3d.png')
+    phantom_3d_render(mu_mono, q_soft, q_bone, coords, os.path.join(OUTDIR, 'phantom_3d.png'))
 
     # 6d. TRUE 3-D geometry diagram
-    geometry_3d(geo, 'geometry_3d.png')
+    geometry_3d(geo, os.path.join(OUTDIR, 'geometry_3d.png'))
 
     # 6e. sinogram (2-D)
-    sinogram_display(projections, geo, 'sinogram.png')
+    sinogram_display(projections, geo, os.path.join(OUTDIR, 'sinogram.png'))
 
     # 6f. noise comparison (2-D)
-    noise_comparison(projections, noisy, N0, geo, 'noise_comparison.png')
+    noise_comparison(projections, noisy, N0, geo, os.path.join(OUTDIR, 'noise_comparison.png'))
 
     # 6g. TRUE 3-D scan GIF (gantry + sinogram build-up)
     print("  Creating 3-D scan animation (this may take a moment) …")
     make_3d_scan_gif(mu_mono, q_soft, q_bone, coords, projections, geo,
-                     'cbct_scan.gif', n_frames=40)
+                     os.path.join(OUTDIR, 'cbct_scan.gif'), n_frames=40)
 
     # 6h. Detector-view GIF (gantry + live 2-D detector image)
     print("  Creating detector-view animation …")
     make_detector_view_gif(mu_mono, q_soft, q_bone, coords, projections,
-                           geo, N0, 'detector_scan.gif', n_frames=72)
+                           geo, N0, os.path.join(OUTDIR, 'detector_scan.gif'), n_frames=72)
 
     # ── validation ────────────────────────────────────────────────
     print("\n" + "=" * 55)
@@ -172,11 +175,11 @@ def main():
     print("=" * 55 + "\n")
     run_validation()
 
-    print("\n✓ Pipeline complete.  Output files:")
+    print(f"\n✓ Pipeline complete.  Output files in {OUTDIR}/:")
     for f in ['slices.png', 'beam_hardening.png', 'phantom_3d.png',
               'geometry_3d.png', 'sinogram.png', 'noise_comparison.png',
               'cbct_scan.gif', 'detector_scan.gif']:
-        print(f"    {f}")
+        print(f"    {OUTDIR}/{f}")
 
 
 if __name__ == "__main__":

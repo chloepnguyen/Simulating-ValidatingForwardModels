@@ -332,7 +332,9 @@ def show_result(res, s, run_id, baseline=None):
     fig.suptitle(f"CBCT run #{run_id}   [{tag}]", fontsize=12)
     fig.tight_layout()
 
-    out = f"sim_run_{run_id:02d}.png"
+    sim_outdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "simulator")
+    os.makedirs(sim_outdir, exist_ok=True)
+    out = os.path.join(sim_outdir, f"sim_run_{run_id:02d}.png")
     fig.savefig(out, dpi=140)
     print(f"\n     figure saved -> {out}")
     if SHOW:
@@ -378,7 +380,7 @@ def main():
 
         run_id += 1
         if not _is_yes(_ask("\nRun again with different settings? (y/n): ")):
-            print("\nDone. Figures: sim_run_01.png, sim_run_02.png, ...")
+            print("\nDone. Figures in simulator/: sim_run_01.png, sim_run_02.png, ...")
             break
 
 

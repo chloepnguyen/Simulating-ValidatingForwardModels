@@ -181,13 +181,14 @@ def fan_beam_forward_fast(image, n_views, n_det, D_SO, D_SD):
 #  RECONSTRUCTION ALGORITHMS
 # ═══════════════════════════════════════════════════════════════════════
 
-def _ramp_filter(sino, dt=1.0):
+def _ramp_filter(sino, dt=1.0, window='ramp'):
     """Apply ramp (Ram-Lak) filter to each row of a sinogram.
 
     Parameters
     ----------
     sino : (n_views, n_det) sinogram
     dt   : detector bin spacing (in the same length units as the sinogram)
+    window : 'ramp' (pure Ram-Lak) or 'hann' (ramp × Hann, reduces ringing)
 
     The ramp in frequency domain is |ν| where ν is in cycles per unit length.
     Since np.fft.fftfreq returns cycles per *sample*, we divide by dt to
@@ -202,6 +203,11 @@ def _ramp_filter(sino, dt=1.0):
     # ramp in frequency domain — scale to physical units
     freqs = np.fft.fftfreq(n_pad)
     ramp = np.abs(freqs) / dt
+
+    if window == 'hann':
+        # Hann window suppresses high-freq ringing from truncation
+        hann = 0.5 * (1 + np.cos(2 * np.pi * freqs))
+        ramp = ramp * hann
 
     # filter
     filtered = np.real(np.fft.ifft(np.fft.fft(padded, axis=1) * ramp, axis=1))
@@ -223,11 +229,14 @@ def recon_fbp_rebin(sinogram, n_views, n_det, D_SO, D_SD, N_recon=256):
     # --- Step 1: Rebin fan → parallel ---
     # fan angle for each detector bin
     gamma = np.arctan2(det_pos, D_SD)
+    gamma_max = np.max(np.abs(gamma))
 
-    # parallel-beam parameters
+    # parallel-beam parameters — ensure par_t covers the full fan
     n_par_det = n_det
-    n_par_views = n_views
-    par_t = np.linspace(-1.2, 1.2, n_par_det)
+    # Fan beam has n_views over 2π; only n_views/2 are unique over π
+    n_par_views = max(n_views // 2, 10)
+    s_max = D_SO * np.sin(gamma_max) * 1.05   # 5 % margin
+    par_t = np.linspace(-s_max, s_max, n_par_det)
     par_theta = np.linspace(0, np.pi, n_par_views, endpoint=False)
 
     par_sino = np.zeros((n_par_views, n_par_det))
@@ -235,14 +244,20 @@ def recon_fbp_rebin(sinogram, n_views, n_det, D_SO, D_SD, N_recon=256):
     for it, theta in enumerate(par_theta):
         for is_, s in enumerate(par_t):
             # corresponding fan-beam coords
+            # θ = β + π/2 − γ  ⟹  β = θ + γ − π/2
+            # (the π/2 offset accounts for the code's source convention:
+            #  source at (D_SO·cos β, D_SO·sin β), not the textbook default)
             gamma_val = np.arcsin(np.clip(s / D_SO, -1, 1))
-            beta_val = theta - gamma_val
+            beta_val = theta + gamma_val - np.pi / 2
             # wrap beta to [0, 2π)
             beta_val = beta_val % (2 * np.pi)
 
             # interpolate from fan sinogram
             ib_float = beta_val / (2 * np.pi) * n_views
-            id_float = (gamma_val - gamma[0]) / (gamma[-1] - gamma[0]) * (n_det - 1)
+            # map fan angle back to detector POSITION, then to index
+            # (det bins are equally spaced in position, not angle)
+            d_val = D_SD * np.tan(gamma_val)
+            id_float = (d_val - det_pos[0]) / (det_pos[-1] - det_pos[0]) * (n_det - 1)
 
             ib0 = int(np.floor(ib_float)) % n_views
             ib1 = (ib0 + 1) % n_views
@@ -258,9 +273,9 @@ def recon_fbp_rebin(sinogram, n_views, n_det, D_SO, D_SD, N_recon=256):
                    wb * wd * sinogram[ib1, id1])
             par_sino[it, is_] = val
 
-    # --- Step 2: Ramp filter (with correct detector spacing) ---
+    # --- Step 2: Ramp filter (Hann-windowed to reduce rebinning ringing) ---
     dt_par = par_t[1] - par_t[0]
-    filtered = _ramp_filter(par_sino, dt=dt_par)
+    filtered = _ramp_filter(par_sino, dt=dt_par, window='hann')
 
     # --- Step 3: Back-project ---
     recon = np.zeros((N_recon, N_recon))
@@ -314,11 +329,11 @@ def recon_fbp_direct(sinogram, n_views, n_det, D_SO, D_SD, N_recon=256):
         Xr =  X * np.cos(beta) + Y * np.sin(beta)
         Yr = -X * np.sin(beta) + Y * np.cos(beta)
 
-        # distance from source to each voxel projected onto central ray
-        U = D_SO + Yr   # along source-detector axis
+        # distance from source to pixel along central ray
+        U = D_SO - Xr   # Xr = component along source direction
 
-        # detector coordinate for each voxel
-        det_val = D_SD * Xr / U
+        # detector coordinate for each voxel (perpendicular displacement)
+        det_val = D_SD * Yr / U
 
         # distance weight
         L2 = U ** 2
@@ -333,8 +348,8 @@ def recon_fbp_direct(sinogram, n_views, n_det, D_SO, D_SD, N_recon=256):
         recon += bp * D_SO**2 / np.clip(L2, 1e-10, None)
 
     # Factor: (1/2)*dbeta = (1/2)*(2π/n_views) = π/n_views
-    # Additional D_SD/D_SO factor corrects for flat-detector ↔ angular
-    # coordinate Jacobian in the ramp convolution (see Kak & Slaney §3.4).
+    # D_SD/D_SO corrects the Jacobian: ramp filter in flat-detector
+    # coordinate a needs scaling to match fan-angle γ space.
     recon *= np.pi / n_views * (D_SD / D_SO)
     return np.clip(recon, 0, None)
 
@@ -524,7 +539,7 @@ class FanBeamSimGUI:
         self.busy = False
 
         # --- layout: left panel (1/5) + right panel (4/5) ---
-        self.left_frame = tk.Frame(root, bg="#1e1e2e", width=280)
+        self.left_frame = tk.Frame(root, bg="#1e1e2e", width=320)
         self.left_frame.pack(side=tk.LEFT, fill=tk.Y, padx=0, pady=0)
         self.left_frame.pack_propagate(False)
 
@@ -554,8 +569,8 @@ class FanBeamSimGUI:
         # --- Acquisition parameters ---
         self._section_label("ACQUISITION")
 
-        self.var_views = tk.IntVar(value=36)
-        self._make_slider("Projection Views", self.var_views, 10, 180,
+        self.var_views = tk.IntVar(value=90)
+        self._make_slider("Projection Views", self.var_views, 10, 720,
                           "Number of source angles around the object")
 
         self.var_det = tk.IntVar(value=64)
@@ -648,12 +663,14 @@ class FanBeamSimGUI:
                          anchor='w', padx=25, pady=(0, 5))
 
     def _build_figures(self):
+        from matplotlib.gridspec import GridSpec
         self.fig = Figure(figsize=(12, 5), dpi=100, facecolor='#1e1e2e')
 
-        # 3 subplots: phantom | sinogram | reconstruction
-        self.ax_phantom = self.fig.add_subplot(1, 3, 1)
-        self.ax_sino    = self.fig.add_subplot(1, 3, 2)
-        self.ax_recon   = self.fig.add_subplot(1, 3, 3)
+        # Wider phantom & recon, narrower sinogram (ratio 4:2:4)
+        gs = GridSpec(1, 3, figure=self.fig, width_ratios=[4, 2, 4])
+        self.ax_phantom = self.fig.add_subplot(gs[0, 0])
+        self.ax_sino    = self.fig.add_subplot(gs[0, 1])
+        self.ax_recon   = self.fig.add_subplot(gs[0, 2])
 
         for ax in [self.ax_phantom, self.ax_sino, self.ax_recon]:
             ax.set_facecolor('#1e1e2e')
@@ -665,9 +682,10 @@ class FanBeamSimGUI:
         self.ax_sino.set_title("Fan-Beam Sinogram", color='#cdd6f4', fontsize=11, pad=10)
         self.ax_recon.set_title("Reconstruction", color='#cdd6f4', fontsize=11, pad=10)
 
-        # show phantom
+        # show phantom — brighter display (vmax at 80% of peak)
+        vmax_display = self.phantom.max() * 0.80
         self.ax_phantom.imshow(self.phantom.T, cmap='gray', origin='lower',
-                               extent=[-1, 1, -1, 1])
+                               extent=[-1, 1, -1, 1], vmin=0, vmax=vmax_display)
         self.ax_phantom.set_xlabel("x [cm]", color='#a6adc8', fontsize=8)
         self.ax_phantom.set_ylabel("y [cm]", color='#a6adc8', fontsize=8)
 
@@ -780,11 +798,11 @@ class FanBeamSimGUI:
         self.ax_sino.set_ylabel("View angle", color='#a6adc8', fontsize=8)
         self.ax_sino.tick_params(colors='#a6adc8', labelsize=7)
 
-        # Reconstruction
+        # Reconstruction — match ground truth brightness (80% of peak)
         self.ax_recon.clear()
         short_name = method.split("(")[0].strip() if "(" in method else method
         self.ax_recon.set_title(f"Recon: {short_name}", color='#cdd6f4', fontsize=11, pad=10)
-        vmax = max(self.phantom.max(), 0.01)
+        vmax = max(self.phantom.max() * 0.80, 0.01)
         self.ax_recon.imshow(recon.T, cmap='gray', origin='lower',
                              extent=[-1, 1, -1, 1], vmin=0, vmax=vmax)
         self.ax_recon.set_xlabel("x [cm]", color='#a6adc8', fontsize=8)

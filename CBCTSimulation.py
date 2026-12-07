@@ -70,8 +70,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-scatter", action="store_true", help="Disable scatter")
     parser.add_argument("--noise", action="store_true", help="Draw Poisson count data")
     parser.add_argument("--seed", type=int, default=20261118, help="Random seed")
-    parser.add_argument("--save-dir", type=Path, default=Path("cbct_results"), metavar="DIR",
-                        help="Folder for figures and NumPy arrays (default: cbct_results)")
+    _script_dir = Path(__file__).resolve().parent
+    parser.add_argument("--save-dir", type=Path, default=_script_dir / "CBCTSimulation", metavar="DIR",
+                        help="Folder for figures and NumPy arrays (default: CBCTSimulation)")
     parser.add_argument("--no-show", action="store_true", help="Do not open figures")
     return parser.parse_args()
 

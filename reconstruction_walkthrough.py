@@ -471,7 +471,7 @@ def demo_final_slices(true_mu, fdk, save='recon_phantom_3slices.png'):
 #  main
 # ═══════════════════════════════════════════════════════════════════════
 
-OUTDIR = "recon_results"   # all figures are written here
+OUTDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reconstruction_walkthrough")   # all figures are written here
 
 
 def main():
