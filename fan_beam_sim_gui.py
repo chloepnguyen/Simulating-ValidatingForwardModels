@@ -17,7 +17,7 @@ Run:  python fan_beam_sim_gui.py
 
 import numpy as np
 import os, sys
-from scipy.ndimage import zoom
+from scipy.ndimage import zoom, map_coordinates
 from scipy.interpolate import RegularGridInterpolator
 import pydicom
 import tkinter as tk
@@ -29,34 +29,24 @@ from matplotlib.figure import Figure
 import threading, time
 
 # ═══════════════════════════════════════════════════════════════════════
-#  REAL CT SLICE — DICOM chest slice 2602 (HU → μ)
+#  PHANTOM SOURCES — Real CT + Analytical Phantoms
 # ═══════════════════════════════════════════════════════════════════════
 
-# Locate the DICOM file — check several likely locations
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-_DICOM_CANDIDATES = [
-    os.path.join(_SCRIPT_DIR, "2602"),
-    os.path.join(_SCRIPT_DIR, "chest_slice_2602.dcm"),
-    os.path.expanduser("/v/raid1b/backup/cnguyen/CT_simulation/Heart_CT/2602"),
-    os.path.join(os.getcwd(), "2602"),
-    os.path.join(os.getcwd(), "chest_slice_2602.dcm"),
-]
+_DICOM_PATH = os.path.join(_SCRIPT_DIR, "data", "2602")
 
-def _find_dicom():
-    for p in _DICOM_CANDIDATES:
-        if os.path.isfile(p):
-            return p
-    raise FileNotFoundError(
-        "DICOM file not found. Expected at /v/raid1b/backup/cnguyen/CT_simulation/Heart_CT "
-        "or next to this script as '2602' or 'chest_slice_2602.dcm'."
-    )
 
 def load_chest_ct(N=128):
     """Load real patient chest CT slice and convert HU → μ (cm⁻¹).
 
     Returns an N×N attenuation map in cm⁻¹.
     """
-    ds = pydicom.dcmread(_find_dicom())
+    if not os.path.isfile(_DICOM_PATH):
+        raise FileNotFoundError(
+            f"DICOM file not found at {_DICOM_PATH}\n"
+            "Place the file at ./data/2602 relative to this script."
+        )
+    ds = pydicom.dcmread(_DICOM_PATH)
     hu = (ds.pixel_array.astype(np.float64)
           * float(getattr(ds, 'RescaleSlope', 1))
           + float(getattr(ds, 'RescaleIntercept', 0)))
@@ -66,6 +56,83 @@ def load_chest_ct(N=128):
     # Downsample to N×N
     mu = zoom(mu_full, N / mu_full.shape[0], order=1)
     return mu
+
+
+def shepp_logan_phantom(N=128):
+    """Generate a modified Shepp-Logan phantom (N×N) in cm⁻¹.
+
+    Returns an attenuation map with realistic μ values.
+    The Shepp-Logan phantom consists of 10 overlapping ellipses that
+    approximate a cross-section of the human head.
+    """
+    mu_water = 0.2
+    ellipses = [
+        ( 0.0,    0.0,    0.69,   0.92,    0,   mu_water * 1.0),
+        ( 0.0,   -0.0184, 0.6624, 0.874,   0,  -mu_water * 0.02),
+        ( 0.22,   0.0,    0.11,   0.31,   -18,  -mu_water * 0.02),
+        (-0.22,   0.0,    0.16,   0.41,    18,  -mu_water * 0.02),
+        ( 0.0,    0.35,   0.21,   0.25,    0,   mu_water * 0.01),
+        ( 0.0,    0.1,    0.046,  0.046,   0,   mu_water * 0.01),
+        ( 0.0,   -0.1,    0.046,  0.046,   0,   mu_water * 0.01),
+        (-0.08,  -0.605,  0.046,  0.023,   0,   mu_water * 0.01),
+        ( 0.0,   -0.605,  0.023,  0.023,   0,   mu_water * 0.01),
+        ( 0.06,  -0.605,  0.023,  0.046,   0,   mu_water * 0.01),
+    ]
+
+    image = np.zeros((N, N), dtype=np.float64)
+    x = np.linspace(-1, 1, N)
+    X, Y = np.meshgrid(x, x, indexing='ij')
+
+    for cx, cy, a, b, angle, mu_val in ellipses:
+        theta = np.deg2rad(angle)
+        Xr = np.cos(theta) * (X - cx) + np.sin(theta) * (Y - cy)
+        Yr = -np.sin(theta) * (X - cx) + np.cos(theta) * (Y - cy)
+        mask = (Xr / a) ** 2 + (Yr / b) ** 2 <= 1.0
+        image[mask] += mu_val
+
+    return np.clip(image, 0, None)
+
+
+def circle_phantom(N=128):
+    """Single uniform disk — validates uniformity and ring artefacts."""
+    mu_water = 0.2
+    x = np.linspace(-1, 1, N)
+    X, Y = np.meshgrid(x, x, indexing='ij')
+    R = np.sqrt(X ** 2 + Y ** 2)
+    image = np.zeros((N, N), dtype=np.float64)
+    image[R <= 0.75] = mu_water
+    return image
+
+
+def multi_circle_phantom(N=128):
+    """Several circles of known μ — validates contrast and resolution."""
+    mu_water = 0.2
+    x = np.linspace(-1, 1, N)
+    X, Y = np.meshgrid(x, x, indexing='ij')
+
+    image = np.zeros((N, N), dtype=np.float64)
+    R = np.sqrt(X ** 2 + Y ** 2)
+    image[R <= 0.85] = mu_water * 0.5
+
+    inserts = [
+        ( 0.0,   0.4,  0.12, mu_water * 2.0),   # bone-like
+        ( 0.0,  -0.4,  0.12, mu_water * 1.5),   # dense tissue
+        ( 0.4,   0.0,  0.12, mu_water * 1.0),   # water
+        (-0.4,   0.0,  0.12, mu_water * 0.3),   # fat-like
+        ( 0.0,   0.0,  0.15, mu_water * 0.8),   # soft tissue
+    ]
+    for cx, cy, r, mu_val in inserts:
+        dist = np.sqrt((X - cx) ** 2 + (Y - cy) ** 2)
+        image[dist <= r] = mu_val
+
+    return image
+
+
+_PHANTOM_GENERATORS = {
+    "Shepp-Logan":  shepp_logan_phantom,
+    "Circle":       circle_phantom,
+    "Multi-Circle": multi_circle_phantom,
+}
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -130,21 +197,24 @@ def fan_beam_forward(image, n_views, n_det, D_SO, D_SD):
 
 
 def fan_beam_forward_fast(image, n_views, n_det, D_SO, D_SD):
-    """Vectorised fan-beam forward projector (much faster)."""
+    """Vectorised fan-beam forward projector.
+
+    Each ray is clipped to the image square [-1, 1]² and sampled only
+    inside it, at half-pixel spacing (midpoint rule).  Sampling the full
+    source→detector segment would waste most samples on empty space and
+    leave several pixels between samples inside the object.
+    """
     N = image.shape[0]
-    pix = np.linspace(-1, 1, N)
-    interp = RegularGridInterpolator((pix, pix), image,
-                                     method='linear',
-                                     bounds_error=False, fill_value=0.0)
+    dx_pix = 2.0 / (N - 1)                 # pixel spacing on [-1, 1]
+    chord_max = 2.0 * np.sqrt(2.0)         # longest chord through the square
+    n_steps = int(np.ceil(chord_max / (0.5 * dx_pix)))
+    frac = ((np.arange(n_steps) + 0.5) / n_steps).reshape(-1, 1)  # midpoints
 
     det_width = 2.5
     det_pos = np.linspace(-det_width, det_width, n_det)
     betas = np.linspace(0, 2 * np.pi, n_views, endpoint=False)
 
     sino = np.zeros((n_views, n_det), dtype=np.float64)
-    # Reduced steps for speed — still accurate enough for 128×128
-    n_steps = max(N, 128)
-    ts = np.linspace(0, 1, n_steps).reshape(-1, 1)
 
     t_start = time.time()
     for ib, beta in enumerate(betas):
@@ -158,16 +228,34 @@ def fan_beam_forward_fast(image, n_views, n_det, D_SO, D_SD):
         # all detector positions at once
         dx_all = dx_c + det_pos * tx   # (n_det,)
         dy_all = dy_c + det_pos * ty
+        ux = dx_all - sx               # ray direction (unnormalised), t ∈ [0, 1]
+        uy = dy_all - sy
+        ray_lens = np.sqrt(ux**2 + uy**2)
 
-        # rays: (n_steps, n_det) for x and y
-        rx = sx + ts * (dx_all - sx)   # (n_steps, n_det)
-        ry = sy + ts * (dy_all - sy)
+        # Slab intersection of each ray with the square [-1, 1]²
+        ux_s = np.where(np.abs(ux) < 1e-12, 1e-12, ux)
+        uy_s = np.where(np.abs(uy) < 1e-12, 1e-12, uy)
+        tx1, tx2 = (-1 - sx) / ux_s, (1 - sx) / ux_s
+        ty1, ty2 = (-1 - sy) / uy_s, (1 - sy) / uy_s
+        t_in  = np.maximum.reduce([np.minimum(tx1, tx2), np.minimum(ty1, ty2),
+                                   np.zeros(n_det)])
+        t_out = np.minimum.reduce([np.maximum(tx1, tx2), np.maximum(ty1, ty2),
+                                   np.ones(n_det)])
+        dt = np.clip(t_out - t_in, 0, None)          # 0 for rays that miss
 
-        pts = np.column_stack([rx.ravel(), ry.ravel()])  # (n_steps*n_det, 2)
-        vals = interp(pts).reshape(n_steps, n_det)
+        # sample points: (n_steps, n_det)
+        ts = t_in + frac * dt
+        rx = sx + ts * ux
+        ry = sy + ts * uy
 
-        ray_lens = np.sqrt((dx_all - sx)**2 + (dy_all - sy)**2)
-        sino[ib, :] = np.sum(vals, axis=0) * (ray_lens / n_steps)
+        # world [-1, 1] → array index [0, N-1]; bilinear, zero outside
+        ix = (rx + 1) * 0.5 * (N - 1)
+        iy = (ry + 1) * 0.5 * (N - 1)
+        vals = map_coordinates(image, [ix.ravel(), iy.ravel()], order=1,
+                               mode='constant', cval=0.0).reshape(n_steps, n_det)
+
+        chord = dt * ray_lens
+        sino[ib, :] = np.sum(vals, axis=0) * (chord / n_steps)
 
         # Progress every 10 views
         if (ib + 1) % 10 == 0 or ib == n_views - 1:
@@ -379,43 +467,60 @@ def _build_voxel_projectors(n_views, n_det, D_SO, D_SD, N_recon,
 
     pix = np.linspace(-1, 1, N_recon)
     dx_pix = pix[1] - pix[0]
+    d_det = det_pos[1] - det_pos[0]
     X, Y = np.meshgrid(pix, pix, indexing='ij')
 
-    # Precompute projection index for each view — (n_sub, N, N)
+    # Pixel-footprint model.  Each pixel is a box of width dx_pix; seen from
+    # the source it is magnified by D_SD/U onto the detector, so it covers
+    #     2·h = dx_pix · D_SD / (U · d_det)   detector bins.
+    # A bin's line integral is (object area inside its ray strip) / (strip
+    # width at the pixel).  The strip width there is d_det·U/D_SD, so a pixel
+    # adds μ·dx_pix² / (d_det·U/D_SD) spread over its footprint, which is
+    # μ·dx_pix per bin-width of overlap.  (Ray obliquity, ≤ 3 % at the fan
+    # edge here, is ignored.)
+    # Precompute footprint centre and half-width (in bins) for each view.
     proj_idx = np.zeros((n_sub, N_recon, N_recon))
+    half_w   = np.zeros((n_sub, N_recon, N_recon))
     for i, beta in enumerate(betas):
         Xr =  X * np.cos(beta) + Y * np.sin(beta)
         Yr = -X * np.sin(beta) + Y * np.cos(beta)
         U = D_SO + Yr
         det_val = D_SD * Xr / U
-        proj_idx[i] = (det_val - det_pos[0]) / (det_pos[-1] - det_pos[0]) * (n_det - 1)
+        proj_idx[i] = (det_val - det_pos[0]) / d_det
+        half_w[i] = 0.5 * dx_pix * D_SD / (U * d_det)
+
+    # most bins any footprint can touch
+    n_off = int(np.ceil(2 * half_w.max())) + 1
+
+    def _footprint(i):
+        """Yield (bin index, overlap in bins, valid mask) per offset for view i."""
+        lo = proj_idx[i].ravel() - half_w[i].ravel()
+        hi = proj_idx[i].ravel() + half_w[i].ravel()
+        j_start = np.floor(lo + 0.5).astype(int)     # bin containing lo
+        for m in range(n_off):
+            j = j_start + m
+            ov = np.minimum(hi, j + 0.5) - np.maximum(lo, j - 0.5)
+            ok = (ov > 0) & (j >= 0) & (j < n_det)
+            yield j, ov, ok
 
     def forward(image):
-        """Voxel-driven forward projector (splat pixels → detector bins)."""
+        """Voxel-driven forward projector (pixel footprints → detector bins)."""
         sino = np.zeros((n_sub, n_det))
+        vals = image.ravel() * dx_pix
         for i in range(n_sub):
-            idx = proj_idx[i].ravel()
-            vals = image.ravel() * dx_pix
-            idx0 = np.clip(np.floor(idx).astype(int), 0, n_det - 2)
-            w = np.clip(idx - idx0, 0, 1)
-            valid = (idx >= 0) & (idx <= n_det - 1)
-            np.add.at(sino[i], idx0[valid], ((1 - w) * vals)[valid])
-            np.add.at(sino[i], np.minimum(idx0 + 1, n_det - 1)[valid],
-                      (w * vals)[valid])
+            for j, ov, ok in _footprint(i):
+                sino[i] += np.bincount(j[ok], weights=(vals * ov)[ok],
+                                       minlength=n_det)
         return sino
 
     def backproject(sino_data):
         """Matched back-projector (exact transpose of forward)."""
-        result = np.zeros((N_recon, N_recon))
+        result = np.zeros(N_recon * N_recon)
         for i in range(n_sub):
-            idx = proj_idx[i]
-            idx0 = np.clip(np.floor(idx).astype(int), 0, n_det - 2)
-            w = np.clip(idx - idx0, 0, 1)
-            valid = (idx >= 0) & (idx <= n_det - 1)
             proj = sino_data[i]
-            bp = (1 - w) * proj[idx0] + w * proj[np.minimum(idx0 + 1, n_det - 1)]
-            result[valid] += bp[valid] * dx_pix
-        return result
+            for j, ov, ok in _footprint(i):
+                result[ok] += proj[j[ok]] * ov[ok]
+        return (result * dx_pix).reshape(N_recon, N_recon)
 
     return forward, backproject
 
@@ -525,15 +630,7 @@ class FanBeamSimGUI:
 
         # --- phantom cache ---
         self.phantom_size = 128  # keep small for speed
-        print("[DEBUG] Loading DICOM chest slice...")
-        try:
-            self.phantom = load_chest_ct(self.phantom_size)
-            print(f"[DEBUG] Loaded OK — shape {self.phantom.shape}, "
-                  f"range [{self.phantom.min():.4f}, {self.phantom.max():.4f}] cm⁻¹")
-        except Exception as e:
-            print(f"[ERROR] Failed to load DICOM: {e}")
-            import traceback; traceback.print_exc()
-            sys.exit(1)
+        self.phantom = None
         self.sinogram = None
         self.recon_image = None
         self.busy = False
@@ -549,11 +646,60 @@ class FanBeamSimGUI:
         # ═══ LEFT PANEL — Controls ═══
         self._build_controls()
 
+        # Load initial phantom (after controls so var_phantom exists)
+        self._load_phantom()
+
         # ═══ RIGHT PANEL — Figures ═══
         self._build_figures()
 
         # Initial run
         self.root.after(500, self.run_simulation)
+
+    def _load_phantom(self):
+        """Load the currently selected phantom."""
+        choice = self.var_phantom.get() if hasattr(self, 'var_phantom') else "Real CT (Chest 2602)"
+        N = self.phantom_size
+
+        if choice == "Real CT (Chest 2602)":
+            print("[DEBUG] Loading DICOM chest slice...")
+            try:
+                self.phantom = load_chest_ct(N)
+                print(f"[DEBUG] Loaded OK — shape {self.phantom.shape}, "
+                      f"range [{self.phantom.min():.4f}, {self.phantom.max():.4f}] cm⁻¹")
+            except Exception as e:
+                print(f"[WARNING] Could not load DICOM: {e}")
+                print("[DEBUG] Falling back to Shepp-Logan phantom.")
+                self.phantom = shepp_logan_phantom(N)
+        else:
+            gen = _PHANTOM_GENERATORS.get(choice, shepp_logan_phantom)
+            print(f"[DEBUG] Generating {choice} phantom...")
+            self.phantom = gen(N)
+            print(f"[DEBUG] Generated — shape {self.phantom.shape}, "
+                  f"range [{self.phantom.min():.4f}, {self.phantom.max():.4f}] cm⁻¹")
+
+    def _on_phantom_change(self, event=None):
+        """Called when phantom dropdown selection changes."""
+        choice = self.var_phantom.get()
+        if choice == "Real CT (Chest 2602)":
+            self.phantom_info_label.config(text="Real CT: Chest slice 2602")
+        else:
+            self.phantom_info_label.config(text=f"Analytical: {choice}")
+        self._load_phantom()
+        self._refresh_phantom_display()
+        self.run_simulation()
+
+    def _refresh_phantom_display(self):
+        """Update the ground truth display after phantom change."""
+        self.ax_phantom.clear()
+        self.ax_phantom.set_facecolor('#1e1e2e')
+        self.ax_phantom.set_title("Ground Truth", color='#cdd6f4', fontsize=11, pad=10)
+        vmax_display = max(self.phantom.max() * 0.80, 0.01)
+        self.ax_phantom.imshow(self.phantom.T, cmap='gray', origin='lower',
+                               extent=[-1, 1, -1, 1], vmin=0, vmax=vmax_display)
+        self.ax_phantom.set_xlabel("x [cm]", color='#a6adc8', fontsize=8)
+        self.ax_phantom.set_ylabel("y [cm]", color='#a6adc8', fontsize=8)
+        self.ax_phantom.tick_params(colors='#a6adc8', labelsize=7)
+        self.canvas.draw()
 
     def _build_controls(self):
         f = self.left_frame
@@ -565,6 +711,25 @@ class FanBeamSimGUI:
                  fg="#a6adc8", bg="#1e1e2e").pack(pady=(0, 15))
 
         sep_color = "#45475a"
+
+        # --- Phantom selector ---
+        self._section_label("PHANTOM")
+
+        self.var_phantom = tk.StringVar(value="Real CT (Chest 2602)")
+        tk.Label(f, text="Input Image", font=("Arial", 9),
+                 fg="#a6adc8", bg="#1e1e2e").pack(anchor='w', padx=20)
+        phantoms = ["Real CT (Chest 2602)", "Shepp-Logan",
+                    "Circle", "Multi-Circle"]
+        self.phantom_combo = ttk.Combobox(f, textvariable=self.var_phantom,
+                                           values=phantoms, state='readonly', width=25)
+        self.phantom_combo.pack(padx=20, pady=(2, 2))
+        self.phantom_combo.bind("<<ComboboxSelected>>", self._on_phantom_change)
+
+        tk.Label(f, text="Analytical phantoms have known μ for validation",
+                 font=("Arial", 7), fg="#6c7086", bg="#1e1e2e",
+                 wraplength=240).pack(anchor='w', padx=25, pady=(0, 5))
+
+        ttk.Separator(f, orient='horizontal').pack(fill=tk.X, padx=15, pady=8)
 
         # --- Acquisition parameters ---
         self._section_label("ACQUISITION")
@@ -616,8 +781,9 @@ class FanBeamSimGUI:
 
         tk.Label(f, text="D_SO = 5.0    D_SD = 10.0", font=("Arial", 9),
                  fg="#6c7086", bg="#1e1e2e").pack(anchor='w', padx=20)
-        tk.Label(f, text="Real CT: Chest slice 2602", font=("Arial", 9),
-                 fg="#6c7086", bg="#1e1e2e").pack(anchor='w', padx=20)
+        self.phantom_info_label = tk.Label(f, text="Real CT: Chest slice 2602",
+                 font=("Arial", 9), fg="#6c7086", bg="#1e1e2e")
+        self.phantom_info_label.pack(anchor='w', padx=20)
         tk.Label(f, text="128×128 (downsampled)", font=("Arial", 9),
                  fg="#6c7086", bg="#1e1e2e").pack(anchor='w', padx=20, pady=(0, 10))
 
@@ -678,12 +844,12 @@ class FanBeamSimGUI:
             for spine in ax.spines.values():
                 spine.set_color('#45475a')
 
-        self.ax_phantom.set_title("Ground Truth (CT Slice)", color='#cdd6f4', fontsize=11, pad=10)
+        self.ax_phantom.set_title("Ground Truth", color='#cdd6f4', fontsize=11, pad=10)
         self.ax_sino.set_title("Fan-Beam Sinogram", color='#cdd6f4', fontsize=11, pad=10)
         self.ax_recon.set_title("Reconstruction", color='#cdd6f4', fontsize=11, pad=10)
 
         # show phantom — brighter display (vmax at 80% of peak)
-        vmax_display = self.phantom.max() * 0.80
+        vmax_display = max(self.phantom.max() * 0.80, 0.01)
         self.ax_phantom.imshow(self.phantom.T, cmap='gray', origin='lower',
                                extent=[-1, 1, -1, 1], vmin=0, vmax=vmax_display)
         self.ax_phantom.set_xlabel("x [cm]", color='#a6adc8', fontsize=8)
